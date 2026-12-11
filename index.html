@@ -1,0 +1,446 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Universal Web Serial + p5.js Bridge</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.4/p5.min.js"></script>
+    <script src="./serialBridge.js"></script>
+    <style>
+      :root {
+        --bg: #12100e;
+        --panel: rgba(20, 17, 14, 0.92);
+        --border: #4a4035;
+        --fg: #ebe2d0;
+        --accent: #e0943e;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--fg);
+        font-family:
+          ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        overflow: hidden;
+      }
+      #topHoverZone {
+        position: fixed;
+        top: 0;
+        left: 0;
+        right: 0;
+        height: 16px;
+        z-index: 9;
+      }
+      #bar {
+        position: fixed;
+        top: 0;
+        left: 0;
+        right: 0;
+        z-index: 10;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 7px;
+        align-items: center;
+        padding: 10px 14px;
+        background: var(--panel);
+        border-bottom: 1px solid var(--border);
+        font-size: 12px;
+        transition:
+          opacity 0.25s ease,
+          transform 0.25s ease;
+      }
+      body.ui-hidden #bar {
+        opacity: 0;
+        transform: translateY(-100%);
+        pointer-events: none;
+      }
+      select,
+      input,
+      button,
+      label.btn {
+        background: #1d1915;
+        color: var(--fg);
+        border: 1px solid var(--border);
+        padding: 6px 10px;
+        font-family: inherit;
+        font-size: 12px;
+        border-radius: 3px;
+      }
+      button,
+      label.btn {
+        cursor: pointer;
+      }
+      button:hover:not(:disabled),
+      label.btn:hover {
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+      button:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+      button.active {
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+      input[type="file"] {
+        display: none;
+      }
+      #status {
+        margin-left: auto;
+        color: var(--accent);
+        font-size: 11px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="topHoverZone" aria-hidden="true"></div>
+    <div id="bar">
+      <select id="boardSelect" title="Microcontroller preset">
+        <option value="ESP32" data-baud="115200">ESP32</option>
+        <option value="Arduino Uno R3" data-baud="9600">Arduino Uno R3</option>
+        <option value="Arduino Uno R4" data-baud="115200">
+          Arduino Uno R4
+        </option>
+      </select>
+
+      <select id="baudSelect" title="Serial baud rate">
+        <option value="9600">9600</option>
+        <option value="57600">57600</option>
+        <option value="115200" selected>115200</option>
+        <option value="custom">Custom...</option>
+      </select>
+      <input
+        id="customBaud"
+        type="number"
+        placeholder="Baud"
+        style="width: 76px; display: none"
+      />
+
+      <input
+        id="varNamesInput"
+        type="text"
+        value="sensor0, sensor1, sensor2"
+        title="Comma-separated variable names matching each serial column"
+        style="width: 210px"
+      />
+      <button id="applyNamesBtn">Set Vars</button>
+
+      <label
+        class="btn"
+        title="Parse board, baud rate, and // @serial vars: from an Arduino or ESP32 .ino file"
+      >
+        Upload .ino
+        <input id="inoFileInput" type="file" accept=".ino,.txt,text/plain" />
+      </label>
+
+      <label class="btn" title="Load a saved .json configuration">
+        Load JSON
+        <input
+          id="configFileInput"
+          type="file"
+          accept=".json,application/json"
+        />
+      </label>
+
+      <button
+        id="exportJsonBtn"
+        title="Download current board, baud, and variable names as .json"
+      >
+        Save JSON
+      </button>
+
+      <button
+        id="simToggleBtn"
+        class="active"
+        title="Toggle built-in demo wave when no board is connected"
+      >
+        Demo Sim: ON
+      </button>
+
+      <button id="audioBtn" title="Start Web Audio generative drone">
+        Audio: OFF
+      </button>
+
+      <button
+        id="autoHideBtn"
+        title="Auto-hide toolbar unless top edge is hovered"
+      >
+        Auto-Hide: OFF
+      </button>
+
+      <button id="connectBtn">Connect Serial</button>
+      <button id="disconnectBtn" disabled>Disconnect</button>
+      <span id="status">Ready (Demo Sim active)</span>
+    </div>
+
+    <script>
+      function parseInoSketch(source) {
+        const result = { board: null, baudRate: null, variables: [] };
+
+        const varsMatch = source.match(
+          /\/\/\s*@serial\s+vars\s*:\s*([^\r\n]+)/i,
+        );
+        if (varsMatch) {
+          result.variables = varsMatch[1]
+            .split(",")
+            .map((v) => v.replace(/[^\w]/g, "").trim())
+            .filter(Boolean);
+        }
+
+        const boardMatch = source.match(/\/\/\s*@board\s*:\s*([^\r\n]+)/i);
+        if (boardMatch) {
+          const rawBoard = boardMatch[1].trim().toLowerCase();
+          if (rawBoard.includes("esp32")) result.board = "ESP32";
+          else if (rawBoard.includes("r4")) result.board = "Arduino Uno R4";
+          else if (rawBoard.includes("uno") || rawBoard.includes("r3"))
+            result.board = "Arduino Uno R3";
+        }
+
+        const baudMatch = source.match(/Serial\.begin\s*\(\s*(\d+)\s*\)/);
+        if (baudMatch) {
+          result.baudRate = Number(baudMatch[1]);
+        }
+
+        if (!result.board) {
+          if (
+            /\b(WiFi\.h|esp_sleep|Wire\.begin\s*\(\s*\d+\s*,\s*\d+\s*\)|ledcSetup|analogReadResolution)/i.test(
+              source,
+            )
+          ) {
+            result.board = "ESP32";
+          } else if (
+            /\b(UNO_R4|R4WiFi|ArduinoLEDMatrix|OpAmp)\b/i.test(source)
+          ) {
+            result.board = "Arduino Uno R4";
+          } else if (/\bSerial\.begin\s*\(\s*9600\s*\)/i.test(source)) {
+            result.board = "Arduino Uno R3";
+          }
+        }
+
+        if (result.variables.length === 0) {
+          const printCalls = [
+            ...source.matchAll(
+              /Serial\.print(?:ln)?\s*\(\s*([A-Za-z_]\w*)\s*\)/g,
+            ),
+          ];
+          const candidates = printCalls
+            .map((m) => m[1])
+            .filter(
+              (id) =>
+                ![
+                  "Serial",
+                  "HIGH",
+                  "LOW",
+                  "true",
+                  "false",
+                  "DEC",
+                  "HEX",
+                  "BIN",
+                ].includes(id),
+            );
+          const unique = [...new Set(candidates)];
+          if (unique.length > 0) {
+            result.variables = unique;
+          }
+        }
+
+        return result;
+      }
+
+      window.initSerialUI = function (bridge, hooks = {}) {
+        const boardSelect = document.getElementById("boardSelect");
+        const baudSelect = document.getElementById("baudSelect");
+        const customBaud = document.getElementById("customBaud");
+        const varNamesInput = document.getElementById("varNamesInput");
+        const applyNamesBtn = document.getElementById("applyNamesBtn");
+        const inoFileInput = document.getElementById("inoFileInput");
+        const configFileInput = document.getElementById("configFileInput");
+        const exportJsonBtn = document.getElementById("exportJsonBtn");
+        const simToggleBtn = document.getElementById("simToggleBtn");
+        const audioBtn = document.getElementById("audioBtn");
+        const autoHideBtn = document.getElementById("autoHideBtn");
+        const topHoverZone = document.getElementById("topHoverZone");
+        const barEl = document.getElementById("bar");
+        const connectBtn = document.getElementById("connectBtn");
+        const disconnectBtn = document.getElementById("disconnectBtn");
+        const statusEl = document.getElementById("status");
+
+        bridge.onStatus = (msg) => {
+          statusEl.textContent = msg;
+        };
+
+        let autoHideEnabled = false;
+        let hideTimer = null;
+
+        function showBar() {
+          clearTimeout(hideTimer);
+          document.body.classList.remove("ui-hidden");
+        }
+
+        function scheduleHideBar(delay = 350) {
+          if (!autoHideEnabled) return;
+          clearTimeout(hideTimer);
+          hideTimer = setTimeout(() => {
+            if (barEl.contains(document.activeElement)) return;
+            document.body.classList.add("ui-hidden");
+          }, delay);
+        }
+
+        autoHideBtn.addEventListener("click", () => {
+          autoHideEnabled = !autoHideEnabled;
+          autoHideBtn.classList.toggle("active", autoHideEnabled);
+          autoHideBtn.textContent = autoHideEnabled
+            ? "Auto-Hide: ON"
+            : "Auto-Hide: OFF";
+          if (autoHideEnabled) {
+            scheduleHideBar(200);
+          } else {
+            showBar();
+          }
+        });
+
+        document.addEventListener("mousemove", (e) => {
+          if (!autoHideEnabled) return;
+          const barBottom = barEl.getBoundingClientRect().bottom;
+          if (e.clientY <= 18) {
+            showBar();
+          } else if (
+            e.clientY > Math.max(barBottom, 18) &&
+            !barEl.matches(":hover")
+          ) {
+            scheduleHideBar(350);
+          }
+        });
+
+        topHoverZone.addEventListener("pointerenter", showBar);
+        barEl.addEventListener("pointerenter", showBar);
+        barEl.addEventListener("pointerleave", () => scheduleHideBar(350));
+        barEl.addEventListener("focusout", () => scheduleHideBar(200));
+        function syncUiFromBridge() {
+          boardSelect.value = bridge.board;
+          const matchedOption = [...baudSelect.options].find(
+            (o) => o.value === String(bridge.baudRate),
+          );
+          if (matchedOption) {
+            baudSelect.value = String(bridge.baudRate);
+            customBaud.style.display = "none";
+          } else {
+            baudSelect.value = "custom";
+            customBaud.style.display = "inline-block";
+            customBaud.value = bridge.baudRate;
+          }
+          varNamesInput.value = bridge.names.join(", ");
+        }
+
+        function getSelectedBaud() {
+          return baudSelect.value === "custom"
+            ? Number(customBaud.value) || 115200
+            : Number(baudSelect.value);
+        }
+
+        boardSelect.addEventListener("change", () => {
+          const opt = boardSelect.selectedOptions[0];
+          bridge.board = boardSelect.value;
+          if (opt.dataset.baud && baudSelect.value !== "custom") {
+            baudSelect.value = opt.dataset.baud;
+            bridge.baudRate = Number(opt.dataset.baud);
+          }
+        });
+
+        baudSelect.addEventListener("change", () => {
+          customBaud.style.display =
+            baudSelect.value === "custom" ? "inline-block" : "none";
+          if (baudSelect.value !== "custom") {
+            bridge.baudRate = Number(baudSelect.value);
+          }
+        });
+
+        applyNamesBtn.addEventListener("click", () => {
+          bridge.setVariableNames(varNamesInput.value.split(","));
+          statusEl.textContent = `Vars: ${bridge.names.join(", ")}`;
+        });
+
+        inoFileInput.addEventListener("change", async (e) => {
+          const file = e.target.files[0];
+          if (!file) return;
+          const source = await file.text();
+          const parsed = parseInoSketch(source);
+
+          bridge.applyConfig({
+            board: parsed.board || bridge.board,
+            baudRate: parsed.baudRate || bridge.baudRate,
+            variables:
+              parsed.variables.length > 0 ? parsed.variables : bridge.names,
+          });
+          syncUiFromBridge();
+          statusEl.textContent = `Loaded ${file.name} (${bridge.board} @ ${bridge.baudRate})`;
+          e.target.value = "";
+        });
+
+        configFileInput.addEventListener("change", async (e) => {
+          const file = e.target.files[0];
+          if (!file) return;
+          try {
+            const cfg = JSON.parse(await file.text());
+            bridge.applyConfig(cfg);
+            syncUiFromBridge();
+            statusEl.textContent = `Loaded JSON (${bridge.board} @ ${bridge.baudRate})`;
+          } catch (err) {
+            statusEl.textContent = `JSON error: ${err.message}`;
+          }
+          e.target.value = "";
+        });
+
+        exportJsonBtn.addEventListener("click", () => {
+          bridge.setVariableNames(varNamesInput.value.split(","));
+          bridge.baudRate = getSelectedBaud();
+          const cfg = bridge.toConfigObject();
+          const blob = new Blob([JSON.stringify(cfg, null, 2)], {
+            type: "application/json",
+          });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          const slug = bridge.board.toLowerCase().replace(/\s+/g, "-");
+          a.href = url;
+          a.download = `serial-config-${slug}.json`;
+          a.click();
+          URL.revokeObjectURL(url);
+          statusEl.textContent = `Exported serial-config-${slug}.json`;
+        });
+
+        simToggleBtn.addEventListener("click", () => {
+          if (!hooks.toggleSim) return;
+          const active = hooks.toggleSim();
+          simToggleBtn.classList.toggle("active", active);
+          simToggleBtn.textContent = active ? "Demo Sim: ON" : "Demo Sim: OFF";
+        });
+
+        audioBtn.addEventListener("click", () => {
+          if (!hooks.toggleAudio) return;
+          const active = hooks.toggleAudio();
+          audioBtn.classList.toggle("active", active);
+          audioBtn.textContent = active ? "Audio: ON" : "Audio: OFF";
+        });
+
+        connectBtn.addEventListener("click", async () => {
+          bridge.setVariableNames(varNamesInput.value.split(","));
+          const ok = await bridge.connect(getSelectedBaud());
+          if (ok) {
+            connectBtn.disabled = true;
+            disconnectBtn.disabled = false;
+          }
+        });
+
+        disconnectBtn.addEventListener("click", async () => {
+          await bridge.disconnect();
+          connectBtn.disabled = false;
+          disconnectBtn.disabled = true;
+        });
+      };
+    </script>
+    <script src="./sketch.js"></script>
+  </body>
+</html>
